@@ -1,0 +1,55 @@
+name: Prepare Irish 5 m terrain
+
+on:
+  workflow_dispatch:
+    inputs:
+      counties:
+        description: Irish counties to prepare (comma-separated; survey coverage is partial)
+        default: Dublin,Wicklow,Meath,Kildare
+        required: true
+        type: string
+  push:
+    paths:
+      - tools/terrain/**
+      - .github/workflows/prepare-irish-terrain.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prepare-irish-terrain
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TERRAIN_COUNTIES: ${{ inputs.counties || 'Dublin,Wicklow,Meath,Kildare' }}
+      TERRAIN_OUTPUT: irish-5m
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install conversion dependencies
+        run: python -m pip install -r tools/terrain/requirements.txt
+      - name: Test numeric conversion and format compatibility
+        run: python -m unittest discover -s tools/terrain -v
+      - name: Prepare licensed bare-earth terrain
+        run: python tools/terrain/prepare_ireland.py --counties "$TERRAIN_COUNTIES" --output "$TERRAIN_OUTPUT"
+      - name: Publish terrain tiles and source attribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=terrain-ireland-5m-v1
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "Irish 5 m terrain packs" \
+              --notes "Licensed Irish bare-earth survey data resampled to approximately 5 m. Coverage is partial. Source dates, checksums and licences are included in index.json and ATTRIBUTION.txt." \
+              --target "$GITHUB_SHA"
+          fi
+          for tile in "$TERRAIN_OUTPUT"/*.bin; do
+            gh release upload "$tag" "$tile" --clobber
+          done
+          gh release upload "$tag" "$TERRAIN_OUTPUT/ATTRIBUTION.txt" --clobber
+          gh release upload "$tag" "$TERRAIN_OUTPUT/index.json" --clobber
