@@ -108,6 +108,10 @@ class NoDtmRasterError(ValueError):
     pass
 
 
+class MissingProjectionError(ValueError):
+    pass
+
+
 def extract_dtm(archive, directory, tii_dtm_name=None):
     with zipfile.ZipFile(archive) as zipped:
         dtm_files = []
@@ -177,10 +181,15 @@ def merge_raster(dataset, output, metadata, source):
         projections = list(Path(dataset.name).parent.glob("*.prj"))
         if len(projections) == 1:
             crs = rasterio.crs.CRS.from_wkt(projections[0].read_text())
+        elif source.get("crs"):
+            crs = rasterio.crs.CRS.from_user_input(source["crs"])
+        if crs is not None:
             with WarpedVRT(dataset, src_crs=crs, crs=crs) as projected:
                 return merge_raster(projected, output, metadata, source)
-    if crs is None or dataset.count != 1:
-        raise ValueError("DTM must have a declared coordinate system and one elevation band")
+    if crs is None:
+        raise MissingProjectionError(f"No authoritative coordinate system for {dataset.name}")
+    if dataset.count != 1:
+        raise ValueError("DTM must have one elevation band")
     if dataset.dtypes[0] not in ("float32", "float64", "int16", "int32"):
         raise ValueError("DTM must contain numeric heights, not hillshade or colour pixels")
     left, bottom, right, top = transform_bounds(crs, "EPSG:4326", *dataset.bounds, densify_pts=21)
@@ -248,10 +257,22 @@ def prepare(output, counties):
                     print(f"EXCLUDED {source['url']}: {error}", flush=True)
                     unavailable.append({"source": source, "reason": str(error)})
                     continue
+                missing_projections = []
+                usable_rasters = 0
                 for dtm in dtms:
                     with rasterio.open(dtm) as dataset:
-                        merge_raster(dataset, output, metadata, source)
-                prepared_sources.append(source)
+                        try:
+                            merge_raster(dataset, output, metadata, source)
+                        except MissingProjectionError as error:
+                            print(f"EXCLUDED raster in {source['url']}: {error}", flush=True)
+                            missing_projections.append(str(error))
+                        else:
+                            usable_rasters += 1
+                if missing_projections:
+                    unavailable.append({"source": source, "reason": "Missing authoritative raster projection",
+                                        "raster_count": len(missing_projections), "examples": missing_projections[:3]})
+                if usable_rasters:
+                    prepared_sources.append(source)
     if not metadata:
         raise RuntimeError("No valid elevation cells were produced")
     index = {

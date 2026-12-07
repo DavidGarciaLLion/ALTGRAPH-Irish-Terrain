@@ -48,6 +48,10 @@ def sources_from_datasets(datasets):
                 "catalogue_url": "https://www.opendatani.gov.uk/dataset/" + dataset["name"],
                 "vertical_datum": "Original source survey datum; not harmonised",
             }
+            if dataset["name"] == "lidar-belfast-city-2006":
+                sources[url]["crs"] = "EPSG:29902"
+                sources[url]["projection_reference"] = "https://opendatani.blob.core.windows.net/dfiriverslidar/RiverBasin_LIDAR_Grid_Index.zip"
+                sources[url]["vertical_datum"] = "Mean Sea Level Belfast"
     return list(sources.values())
 
 
