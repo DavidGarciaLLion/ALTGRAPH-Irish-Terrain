@@ -5,7 +5,7 @@ on:
     inputs:
       counties:
         description: Irish counties to prepare (comma-separated; survey coverage is partial)
-        default: Dublin,Wicklow,Meath,Kildare
+        default: all
         required: true
         type: string
   push:
@@ -23,9 +23,9 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
-      TERRAIN_COUNTIES: ${{ inputs.counties || 'Dublin,Wicklow,Meath,Kildare' }}
+      TERRAIN_COUNTIES: ${{ inputs.counties || 'all' }}
       TERRAIN_OUTPUT: irish-5m
     steps:
       - uses: actions/checkout@v4
@@ -37,12 +37,17 @@ jobs:
       - name: Test numeric conversion and format compatibility
         run: python -m unittest discover -s tools/terrain -v
       - name: Prepare licensed bare-earth terrain
-        run: python tools/terrain/prepare_ireland.py --counties "$TERRAIN_COUNTIES" --output "$TERRAIN_OUTPUT"
+        run: |
+          if [ "$TERRAIN_COUNTIES" != all ]; then
+            echo "The all-island release must include all sources. Use the CLI for regional offline preparation." >&2
+            exit 1
+          fi
+          python tools/terrain/prepare_ireland.py --counties "$TERRAIN_COUNTIES" --output "$TERRAIN_OUTPUT"
       - name: Publish terrain tiles and source attribution
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=terrain-ireland-5m-v1
+          tag=terrain-ireland-5m-v2
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "Irish 5 m terrain packs" \
               --notes "Licensed Irish bare-earth survey data resampled to approximately 5 m. Coverage is partial. Source dates, checksums and licences are included in index.json and ATTRIBUTION.txt." \

@@ -14,18 +14,19 @@ import numpy as np
 import rasterio
 from affine import Affine
 from rasterio.warp import Resampling, reproject, transform_bounds
+from northern_ireland import sources_for_northern_ireland
 
 
 VOID = -32768
 HEADER = struct.Struct("<4sii4d")
-DEFAULT_COUNTIES = ("Dublin", "Wicklow", "Meath", "Kildare")
+DEFAULT_COUNTIES = ("all",)
 DUBLIN_AREAS = ("Dublin", "Dublin City", "Fingal", "South Dublin", "DunLaoghaireRathdown")
 SERVICES = (
     ("GSI/DCHG/Discovery Programme", "IE_GSI_LiDAR_Coverage_GSI_DCHG_DP_IE26_ITM", 0, "COUNTY"),
     ("GSI/Office of Public Works", "IE_GSI_LiDAR_Coverage_OPW_IE26_ITM", 3, "LOCATION"),
     ("GSI/Transport Infrastructure Ireland", "IE_GSI_LiDAR_Coverage_TII_IE26_ITM", 0, "LOCATION"),
 )
-RELEASE_URL = "https://github.com/DavidGarciaLLion/ALTGRAPH-Irish-Terrain/releases/download/terrain-ireland-5m-v1"
+RELEASE_URL = "https://github.com/DavidGarciaLLion/ALTGRAPH-Irish-Terrain/releases/download/terrain-ireland-5m-v2"
 
 
 def request_json(url):
@@ -38,6 +39,7 @@ def request_json(url):
 
 
 def sources_for(counties):
+    all_island = counties == ("all",)
     areas = sorted(set(counties) | (set(DUBLIN_AREAS) if "Dublin" in counties else set()))
     if any(not area.replace(" ", "").isalpha() for area in areas):
         raise ValueError("County names must contain only letters and spaces")
@@ -47,7 +49,7 @@ def sources_for(counties):
         offset = 0
         while True:
             parameters = urllib.parse.urlencode({
-                "where": f"{area_field} IN ({values})",
+                "where": "1=1" if all_island else f"{area_field} IN ({values})",
                 "outFields": f"DATA_URL,DATA_NAME,LICENCE,RESOLUTION,DATECAPTUR,{area_field}",
                 "returnGeometry": "false",
                 "resultOffset": offset,
@@ -76,10 +78,14 @@ def sources_for(counties):
                     "url": url, "name": fields["DATA_NAME"], "provider": provider,
                     "area": fields[area_field], "resolution_m": resolution,
                     "capture_date": fields.get("DATECAPTUR"), "licence": licence,
+                    "vertical_datum": "Malin Head (source surveys)",
                 }
             if not result.get("exceededTransferLimit"):
                 break
             offset += len(features)
+    if all_island:
+        for source in sources_for_northern_ireland():
+            sources[source["url"]] = source
     if not sources:
         raise RuntimeError("No licensed terrain surveys found for the selected counties")
     return sorted(sources.values(), key=lambda item: (item["resolution_m"], item["url"]))
@@ -97,11 +103,15 @@ def download(url, destination):
             raise IOError(f"Incomplete terrain download: {url}")
 
 
+class NoDtmRasterError(ValueError):
+    pass
+
+
 def extract_dtm(archive, directory, tii_dtm_name=None):
     with zipfile.ZipFile(archive) as zipped:
         dtm_files = []
         for member in zipped.infolist():
-            name = member.filename
+            name = member.filename.replace("\\", "/")
             lower = name.lower()
             is_tii_dtm = tii_dtm_name is not None and Path(name).name.lower() == tii_dtm_name.lower() + ".tif"
             if member.is_dir() or ("dtm" not in lower and not is_tii_dtm) or "dsm" in lower:
@@ -113,12 +123,12 @@ def extract_dtm(archive, directory, tii_dtm_name=None):
             with zipped.open(member) as source, target.open("wb") as output:
                 while chunk := source.read(1024 * 1024):
                     output.write(chunk)
-            if lower.endswith((".tif", ".tiff")):
+            if lower.endswith((".tif", ".tiff", ".asc", ".img")):
                 dtm_files.append(target)
             elif lower.endswith("/hdr.adf"):
                 dtm_files.append(target.parent)
     if not dtm_files:
-        raise ValueError(f"No numeric DTM raster found in {archive.name}")
+        raise NoDtmRasterError(f"No labelled numeric DTM raster found in {archive.name}")
     return dtm_files
 
 
@@ -161,11 +171,16 @@ def decode_tile(payload):
 
 
 def merge_raster(dataset, output, metadata, source):
-    if dataset.crs is None or dataset.count != 1:
+    crs = dataset.crs
+    if crs is None and Path(dataset.name).suffix.lower() == ".asc":
+        projections = list(Path(dataset.name).parent.glob("*.prj"))
+        if len(projections) == 1:
+            crs = rasterio.crs.CRS.from_wkt(projections[0].read_text())
+    if crs is None or dataset.count != 1:
         raise ValueError("DTM must have a declared coordinate system and one elevation band")
     if dataset.dtypes[0] not in ("float32", "float64", "int16", "int32"):
         raise ValueError("DTM must contain numeric heights, not hillshade or colour pixels")
-    left, bottom, right, top = transform_bounds(dataset.crs, "EPSG:4326", *dataset.bounds, densify_pts=21)
+    left, bottom, right, top = transform_bounds(crs, "EPSG:4326", *dataset.bounds, densify_pts=21)
     if not (50 < bottom < top < 57 and -12 < left < right < -4):
         raise ValueError(f"DTM is outside Ireland: {dataset.name}")
     for latitude in range(math.floor(bottom * 10), math.ceil(top * 10)):
@@ -176,7 +191,7 @@ def merge_raster(dataset, output, metadata, source):
             values = np.full((rows, cols), np.nan, dtype="float32")
             reproject(
                 source=rasterio.band(dataset, 1), destination=values,
-                src_transform=dataset.transform, src_crs=dataset.crs, src_nodata=dataset.nodata,
+                src_transform=dataset.transform, src_crs=crs, src_nodata=dataset.nodata,
                 dst_transform=transform, dst_crs="EPSG:4326", dst_nodata=np.nan,
                 resampling=Resampling.average, warp_mem_limit=32, num_threads=1,
             )
@@ -214,6 +229,8 @@ def prepare(output, counties):
     sources = sources_for(counties)
     print(f"Preparing {len(sources)} licensed source archives for {', '.join(counties)}", flush=True)
     metadata = {}
+    unavailable = []
+    prepared_sources = []
     with rasterio.Env(GDAL_CACHEMAX=64 * 1024 * 1024):
         for number, source in enumerate(sources, 1):
             print(f"[{number}/{len(sources)}] {source['provider']}: {source['name']} ({source['area']})", flush=True)
@@ -222,19 +239,30 @@ def prepare(output, counties):
                 archive = directory / "source.zip"
                 download(source["url"], archive)
                 tii_name = source["name"] if source["provider"] == "GSI/Transport Infrastructure Ireland" else None
-                for dtm in extract_dtm(archive, directory / "dtm", tii_name):
+                try:
+                    dtms = extract_dtm(archive, directory / "dtm", tii_name)
+                except NoDtmRasterError as error:
+                    print(f"EXCLUDED {source['url']}: {error}", flush=True)
+                    unavailable.append({"source": source, "reason": str(error)})
+                    continue
+                for dtm in dtms:
                     with rasterio.open(dtm) as dataset:
                         merge_raster(dataset, output, metadata, source)
+                prepared_sources.append(source)
     if not metadata:
         raise RuntimeError("No valid elevation cells were produced")
     index = {
-        "version": 1, "resolution_m": 5, "vertical_datum": "Malin Head (source surveys)",
+        "version": 1, "resolution_m": 5, "vertical_datum": "Original source survey datums; not harmonised",
         "coverage_note": "Survey coverage is partial. No 30 m terrain is relabelled as 5 m.",
-        "counties": list(counties), "base_url": RELEASE_URL, "sources": sources,
+        "counties": list(counties), "base_url": RELEASE_URL, "sources": prepared_sources,
+        "unavailable_sources": unavailable,
         "tiles": sorted(metadata.values(), key=lambda item: item["name"]),
     }
-    (output / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")
-    attribution = sorted(set(source["licence"] for source in sources))
+    index_text = json.dumps(index, separators=(",", ":"))
+    if len(index_text) > 4_000_000:
+        raise ValueError("Prepared index exceeds the application's download limit")
+    (output / "index.json").write_text(index_text, encoding="utf-8")
+    attribution = sorted(set(source["licence"] for source in prepared_sources))
     (output / "ATTRIBUTION.txt").write_text(
         "Irish 5 m terrain derived from licensed bare-earth DTM surveys.\n"
         "Resampled to approximately 5 m horizontal grid spacing; this is not an altitude accuracy claim.\n"

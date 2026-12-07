@@ -11,6 +11,53 @@ from prepare_ireland import decode_tile, encode_tile, extract_dtm, merge_raster,
 
 
 class TerrainPreparationTest(unittest.TestCase):
+    def test_northern_ireland_ascii_uses_shared_authoritative_projection(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            grid = root / "DTM_1M"
+            grid.mkdir()
+            raster = grid / "belfast_dtm.asc"
+            raster.write_text(
+                "ncols 16\nnrows 16\nxllcorner 333877.5\nyllcorner 370030.5\n"
+                "cellsize 1\nNODATA_value -9999\n" +
+                "\n".join(" ".join(["100"] * 16) for _ in range(16)) + "\n"
+            )
+            (grid / "survey_dtm.prj").write_text(
+                'PROJCS["TM65_Irish_Grid",GEOGCS["GCS_TM65",DATUM["D_TM65",'
+                'SPHEROID["Airy_Modified",6377340.189,299.3249646]],'
+                'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],'
+                'PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",200000.0],'
+                'PARAMETER["False_Northing",250000.0],PARAMETER["Central_Meridian",-8.0],'
+                'PARAMETER["Scale_Factor",1.000035],PARAMETER["Latitude_Of_Origin",53.5],'
+                'UNIT["Meter",1.0]]'
+            )
+            import rasterio
+            with rasterio.open(raster) as dataset:
+                metadata = {}
+                source = {"area": "Northern Ireland", "provider": "OSNI", "url": "https://example.invalid/fixture"}
+                merge_raster(dataset, root, metadata, source)
+                self.assertTrue(metadata)
+                for item in metadata.values():
+                    values, *_ = decode_tile((root / item["name"]).read_bytes())
+                    np.testing.assert_allclose(values[np.isfinite(values)], 100.0, atol=0.05)
+                    self.assertTrue(54 < item["south"] < 56)
+
+    def test_ascii_extraction_preserves_projection_and_rejects_windows_traversal(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            archive = root / "source.zip"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("DTM_1M\\terrain_dtm.asc", b"fixture")
+                zipped.writestr("DTM_1M\\terrain_dtm.prj", b"projection")
+                zipped.writestr("DSM_1M\\terrain_dsm.asc", b"not terrain")
+            rasters = extract_dtm(archive, root / "extracted")
+            self.assertEqual([root / "extracted/DTM_1M/terrain_dtm.asc"], rasters)
+            self.assertTrue((root / "extracted/DTM_1M/terrain_dtm.prj").exists())
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("..\\dtm_escape.asc", b"unsafe")
+            with self.assertRaises(ValueError):
+                extract_dtm(archive, root / "unsafe")
+
     def test_dem5_encoding_preserves_signed_heights_and_missing_cells(self):
         values = np.array([[12.34, -4.26], [np.nan, 52.0]], dtype="float32")
         encoded = encode_tile(values, 53.4, -6.3, 0.001, 0.001)
