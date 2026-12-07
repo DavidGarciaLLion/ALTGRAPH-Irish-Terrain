@@ -14,6 +14,7 @@ import numpy as np
 import rasterio
 from affine import Affine
 from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.vrt import WarpedVRT
 from northern_ireland import sources_for_northern_ireland
 
 
@@ -176,6 +177,8 @@ def merge_raster(dataset, output, metadata, source):
         projections = list(Path(dataset.name).parent.glob("*.prj"))
         if len(projections) == 1:
             crs = rasterio.crs.CRS.from_wkt(projections[0].read_text())
+            with WarpedVRT(dataset, src_crs=crs, crs=crs) as projected:
+                return merge_raster(projected, output, metadata, source)
     if crs is None or dataset.count != 1:
         raise ValueError("DTM must have a declared coordinate system and one elevation band")
     if dataset.dtypes[0] not in ("float32", "float64", "int16", "int32"):
